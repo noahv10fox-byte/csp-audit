@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -255,3 +257,134 @@ def test_cli_usage_and_file_errors(tmp_path: Path, capsys: pytest.CaptureFixture
     assert "error: cannot read" in capsys.readouterr().err
     assert main([str(tmp_path)]) == 1
     assert "error: cannot read" in capsys.readouterr().err
+
+
+def test_meta_tag_policies_and_attribute_order() -> None:
+    page = (
+        "<!doctype html><html><head>"
+        '<meta http-equiv="Content-Security-Policy" '
+        "content=\"default-src 'self'; script-src 'self'; object-src 'none'; "
+        "frame-ancestors 'none'; base-uri 'none'; form-action 'self'\">"
+        "<META content=\"default-src 'none'; script-src *\" "
+        "HTTP-EQUIV=Content-Security-Policy>"
+        "</head><body>https://example.com</body></html>"
+    )
+    extracted = extract_policies(page)
+    assert len(extracted) == 2
+    assert extracted[0][0] is False
+    assert extracted[0][1].startswith("default-src 'self'")
+    result = audit_text(page, "page.html")
+    assert len(result.policies) == 2
+    assert [(f.code, f.severity) for f in result.findings] == [
+        ("wildcard-source", "high"),
+        ("missing-base-uri", "medium"),
+        ("missing-frame-ancestors", "medium"),
+        ("missing-form-action", "low"),
+    ]
+    # The HTML body text is not mistaken for CSP header lines.
+    assert (
+        audit_text(page.replace("Content-Security-Policy", "X"), "plain.html").findings[0].code
+        == "missing-csp"
+    )
+
+
+def test_strict_dynamic_and_nonce_downgrade_unsafe_inline() -> None:
+    strict = audit_argument(
+        "default-src 'none'; script-src 'strict-dynamic' 'unsafe-inline' https:; "
+        "style-src 'self'; object-src 'none'; frame-ancestors 'none'; "
+        "base-uri 'none'; form-action 'self'"
+    )
+    pairs = [(f.code, f.severity, f.message) for f in strict.findings]
+    assert any(
+        code == "unsafe-inline"
+        and severity == "low"
+        and "ignored by browsers that support 'strict-dynamic'" in message
+        for code, severity, message in pairs
+    )
+    assert (
+        "scheme-source",
+        "medium",
+        "scheme-only source https: allows any HTTPS host in script-src",
+    ) in pairs
+    nonce = "A" * 20
+    nonced = audit_argument(
+        f"default-src 'none'; script-src 'nonce-{nonce}' 'unsafe-inline'; "
+        "style-src 'self'; object-src 'none'; frame-ancestors 'none'; "
+        "base-uri 'none'; form-action 'self'"
+    )
+    assert [(f.code, f.severity) for f in nonced.findings] == [("unsafe-inline", "low")]
+    assert "ignored when a nonce or hash is present" in nonced.findings[0].message
+
+
+def test_default_src_fallback_for_script_and_style() -> None:
+    result = audit_argument(
+        "default-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; "
+        "base-uri 'none'; form-action 'self'"
+    )
+    assert [(f.code, f.severity) for f in result.findings] == [("unsafe-inline", "high")]
+    styled = audit_argument(
+        "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; "
+        "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    )
+    assert [(f.code, f.severity) for f in styled.findings] == [("unsafe-inline", "medium")]
+
+
+def test_unknown_directive_and_wildcard_hosts() -> None:
+    result = audit_argument(
+        "default-src 'none'; script-src https://*; script-srce 'self'; "
+        "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    )
+    pairs = [(f.code, f.severity, f.message) for f in result.findings]
+    assert any(
+        code == "unknown-directive" and "browsers ignore it" in message
+        for code, _, message in pairs
+    )
+    assert (
+        "wildcard-source",
+        "high",
+        "wildcard host source https://* is allowed in script-src",
+    ) in pairs
+
+
+def test_weak_nonces_and_hashes() -> None:
+    valid_hash = "A" * 43
+    result = audit_argument(
+        "default-src 'none'; script-src 'nonce-abc' 'sha256-short' "
+        f"'sha256-{valid_hash}' 'nonce-'; "
+        "style-src 'self'; object-src 'none'; frame-ancestors 'none'; "
+        "base-uri 'none'; form-action 'self'"
+    )
+    weak = [(f.code, f.severity) for f in result.findings]
+    assert weak.count(("weak-nonce", "medium")) == 2
+    assert weak.count(("weak-hash", "medium")) == 1
+    assert len(weak) == 3
+
+
+def test_invalid_utf8_and_binary_inputs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary = tmp_path / "page.bin"
+    binary.write_bytes(b"\xff\xfe\x00Content-Security-Policy: default-src *")
+    assert main([str(binary)]) == 1
+    assert "not valid UTF-8" in capsys.readouterr().err
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("Content-Security-Policy: default-src *\n"))
+    assert main(["-"]) == 0
+    assert "wildcard-source" in capsys.readouterr().out
+
+    monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(b"\xff\xfe")))
+    assert main(["-"]) == 1
+    assert "stdin is not valid UTF-8" in capsys.readouterr().err
+
+
+def test_fuzz_random_policies_never_crash() -> None:
+    import random
+
+    rng = random.Random(4242)
+    alphabet = "abc ';*:/_-{},()=<>\\\n\t0123456789"
+    for _ in range(300):
+        raw = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 200)))
+        result = audit_argument(raw)
+        assert len(result.policies) == 1
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 120)))
+        audit_text(text, "fuzz")
