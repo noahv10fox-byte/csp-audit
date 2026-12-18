@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
-_Version: 0.2.0_
+_Version: 0.3.0_
 
 `csp-audit` reads Content-Security-Policy offline and reports weak or missing
 protection: wildcard and scheme-only sources, `'unsafe-inline'` and
@@ -100,6 +100,32 @@ cat response.headers | csp-audit -
   enforced policy exists the audit is `high` (`no-enforced-policy`); no CSP at
   all is `high` (`missing-csp`).
 
+## CI integration (0.3.0)
+
+The audit can run as a CI gate:
+
+```sh
+# SARIF 2.1.0 for code scanning dashboards
+csp-audit --policy "default-src 'self'" --format sarif > csp-audit.sarif
+
+# Gate only on high findings, hide low findings from reports
+csp-audit --policy "default-src 'self'" --fail-on high --min-severity medium
+
+# Accept current findings, then fail only on new ones
+csp-audit --policy "default-src 'self'" --write-baseline baseline.json
+csp-audit --policy "default-src 'self'" --baseline baseline.json --fail-on medium
+
+# Suppress accepted findings with a code and an optional path glob
+printf 'weak-setting sysctl.d/*\n' > .auditignore
+csp-audit --policy "default-src 'self'" --ignore .auditignore --fail-on high
+```
+
+`--fail-on` accepts `none`, `low`, `medium` or `high`; `--strict` still means
+"fail on any finding". `--format` accepts `text`, `json` or `sarif`, and
+`--json` remains an alias for JSON. Baseline files store stable fingerprints
+built from the rule code and message, not line numbers. `.auditignore` lines
+use `<code> [path-glob]` and `#` comments.
+
 ## Limits
 
 - This is a static policy review, not a browser simulation. It does not know
@@ -124,6 +150,9 @@ cat response.headers | csp-audit -
   and vendor-specific directives are reported as unknown.
 - Input is decoded as UTF-8 only. There is no size limit and no network
   access.
+
+- - Baseline fingerprints cover the rule code and message; when a policy is
+  supplied with `--policy`, the SARIF location is the source label `argument`.
 
 ## Development
 

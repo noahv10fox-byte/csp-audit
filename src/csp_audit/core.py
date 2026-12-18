@@ -255,6 +255,14 @@ def _source_findings(label: str, directives: dict[str, tuple[str, ...]]) -> list
                     add("medium", "data-source", f"data: source is allowed in {name}")
             elif source == "blob:" and name in {"default-src", "script-src", "script-src-elem"}:
                 add("medium", "blob-source", f"blob: source is allowed in {name}")
+            elif source == "'wasm-unsafe-eval'" and effective_script:
+                add("medium", "wasm-unsafe-eval", f"'wasm-unsafe-eval' is allowed in {name}")
+            elif source.startswith("filesystem:"):
+                add(
+                    "medium",
+                    "filesystem-source",
+                    f"filesystem: source {source} is allowed in {name}",
+                )
             elif source.startswith("'nonce-"):
                 body = source[7:]
                 if not source.endswith("'") or not body:

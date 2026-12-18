@@ -1,3 +1,3 @@
 """csp-audit: offline audit of Content-Security-Policy policies."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

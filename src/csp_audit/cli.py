@@ -6,11 +6,22 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from . import __version__
 from .core import AuditResult, audit_argument, audit_text
+from .gate import (
+    GateError,
+    add_ci_options,
+    build_sarif,
+    emit_format,
+    finalize,
+    suppression_line,
+)
 from .report import render_text, report_to_dict
+
+TOOL = "csp-audit"
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -29,11 +40,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="raw Content-Security-Policy value to audit instead of a header file",
     )
     parser.add_argument("--json", action="store_true", help="emit the audit as JSON")
-    parser.add_argument(
-        "--strict",
-        action="store_true",
-        help="exit with status 2 when the audit has findings",
-    )
+    add_ci_options(parser, "exit with status 2 when the audit has findings")
     return parser
 
 
@@ -78,11 +85,48 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"error: cannot read {args.path}: not valid UTF-8 text", file=sys.stderr)
             return 1
         result = audit_text(text, args.path)
-    if args.json:
-        print(json.dumps(report_to_dict(result), indent=2))
+
+    records = [
+        {
+            "path": result.source,
+            "line": 1,
+            "code": finding.code,
+            "severity": finding.severity,
+            "message": finding.message,
+        }
+        for finding in result.findings
+    ]
+    try:
+        outcome = finalize(records, args, tool=TOOL, version=__version__)
+    except GateError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    kept = tuple(
+        finding for index, finding in enumerate(result.findings) if index in outcome.kept_ids
+    )
+    filtered = replace(result, findings=kept)
+
+    fmt = emit_format(args)
+    if fmt == "sarif":
+        print(
+            json.dumps(
+                build_sarif(
+                    TOOL, __version__, outcome.kept, suppressed_count=len(outcome.suppressed)
+                ),
+                indent=2,
+            )
+        )
+    elif fmt == "json":
+        payload: dict[str, object] = report_to_dict(filtered)
+        if outcome.suppressed:
+            payload["suppressed_count"] = len(outcome.suppressed)
+        print(json.dumps(payload, indent=2))
     else:
-        print(render_text(result))
-    if args.strict and result.findings:
+        print(render_text(filtered))
+        if outcome.suppressed:
+            print(suppression_line(outcome))
+
+    if outcome.should_fail():
         return 2
     return 0
 
